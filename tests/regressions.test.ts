@@ -6,6 +6,7 @@ import "./cloud-signin.test";
 import "./cloud-browser.test";
 import "./skip.test";
 import "./upnext.test";
+import "./early-next.test";
 import "./captions.test";
 import "./discovery.test";
 import "./stream-start.test";

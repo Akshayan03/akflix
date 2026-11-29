@@ -91,12 +91,15 @@ import SkipControls, { type CreditsCardView, type SkipNotice } from "@/component
 import { openingWindow } from "@/lib/skip/detector";
 import { desktopSkipReader, probeMediaDuration } from "@/lib/skip/desktopSource";
 import {
+  advanceCountdown,
   autoplayAtEnd,
   creditsCard,
+  endIsReal,
   markersFromJellyfinSegments,
   nextCountdown,
   skipView,
   sourceKey,
+  type CountdownClock,
   type SkipMarkers,
   type SkippableKind,
 } from "@/lib/skip/markers";
@@ -452,8 +455,18 @@ export default function PlayerHost() {
     next: (() => void) | null;
     dismissCard: (() => void) | null;
   }>({ skip: null, next: null, dismissCard: null });
-  /** Media time the credits card appeared at (its countdown runs from there); null while it is down. */
+  /** Media time the credits card appeared at; null while it is down. */
   const cardShownAtRef = useRef<number | null>(null);
+  /** Real seconds of playback the card has been up (the countdown); null while it is down. */
+  const countdownClockRef = useRef<CountdownClock | null>(null);
+  /**
+   * The duration is the file's own (WebKit's for a plain stream, FFmpeg's
+   * probe for a conversion), not the catalog estimate: the credits card waits
+   * for it, and an `ended` short of it is a stream that stopped.
+   */
+  const [durationSettled, setDurationSettled] = useState(false);
+  /** Where the last `ended` short of the end was, to accept a second one there. */
+  const earlyEndRef = useRef<number | null>(null);
   /** Episodes autoplay started in a row with no key press or click: three, and Akflix asks first. */
   const autoplayStreakRef = useRef(0);
   /** The next episode is being started (the countdown or the end fired once). */
@@ -582,6 +595,9 @@ export default function PlayerHost() {
     setCreditsDismissed(false);
     setHeldAtEnd(false);
     cardShownAtRef.current = null;
+    countdownClockRef.current = null;
+    setDurationSettled(false);
+    earlyEndRef.current = null;
     advancingRef.current = false;
     setNextEpisode(undefined);
     skipTimeRef.current = null;
@@ -832,6 +848,9 @@ export default function PlayerHost() {
       setSeekFeedback(null);
       scrubTimeRef.current = null;
       nextEpisodeRef.current = null;
+      setDurationSettled(false);
+      earlyEndRef.current = null;
+      countdownClockRef.current = null;
       _sync({
         buffering: true,
         hasNext: !!request.episodeQueue?.length,
@@ -906,6 +925,7 @@ export default function PlayerHost() {
               if (!current || (current.playbackRequestId ?? current.id) !== probeFor) return;
               if (!(seconds > 0)) return;
               current.durationSeconds = seconds;
+              setDurationSettled(true);
               _sync({ duration: seconds });
             })
             .catch(() => {});
@@ -1196,10 +1216,10 @@ export default function PlayerHost() {
    * error, even once the engine has the bytes. Loading the same URL again at
    * the same position makes it request them anew. The release is unchanged.
    */
-  const rereadDirectSource = useCallback(() => {
+  const rereadDirectSource = useCallback((afterEnd = false) => {
     const video = videoRef.current;
     const request = directRequestRef.current;
-    if (!video || !request || request.compatibility || video.paused) return;
+    if (!video || !request || request.compatibility || (video.paused && !afterEnd)) return;
     const position = video.currentTime;
     rereadingRef.current = position;
     rereadCanPlayRef.current = true;
@@ -1519,25 +1539,35 @@ export default function PlayerHost() {
   // databases), else FALLBACK_CARD_SECONDS before the end of an episode.
   // Held at the end when the next episode did not start by itself.
   const isEpisode = !!session?.isEpisode;
+  // A media server's sessions report the item's own length.
+  const mediaEndSettled = !session?.direct || durationSettled;
   const card = creditsCard({
     markers: skipMarkers,
     time: heldAtEnd ? Math.max(0, mediaEnd - 1) : currentTime,
     duration: mediaEnd,
+    durationSettled: heldAtEnd || mediaEndSettled,
     isEpisode,
     hasNext,
     dismissed: creditsDismissed,
   });
-  // Ref bookkeeping during render, like skipActionsRef: the countdown is
-  // measured in media time from where the card first appeared.
-  if (!card) cardShownAtRef.current = null;
-  else if (cardShownAtRef.current === null) cardShownAtRef.current = heldAtEnd ? mediaEnd : currentTime;
+  // Ref bookkeeping during render, like skipActionsRef: the countdown runs in
+  // real seconds of playback from where the card first appeared (10 s at 2x
+  // too); advancing it twice for one time update adds nothing.
+  if (!card) {
+    cardShownAtRef.current = null;
+    countdownClockRef.current = null;
+  } else if (cardShownAtRef.current === null) {
+    cardShownAtRef.current = heldAtEnd ? mediaEnd : currentTime;
+    countdownClockRef.current = { at: currentTime, elapsed: 0 };
+  } else if (countdownClockRef.current) {
+    countdownClockRef.current = advanceCountdown(countdownClockRef.current, currentTime, playbackRate);
+  }
   const countdown =
     card?.kind === "next" && !heldAtEnd
       ? nextCountdown({
           autoplay: autoPlayNextEpisode,
           streak: autoplayStreakRef.current,
-          shownAt: cardShownAtRef.current ?? currentTime,
-          time: currentTime,
+          elapsed: countdownClockRef.current?.elapsed ?? 0,
         })
       : null;
   clockShownRef.current = controlsVisible || !!skip.button || !!card || !!skipNotice || mode !== "expanded";
@@ -1577,13 +1607,25 @@ export default function PlayerHost() {
     setCreditsDismissed(true);
   }, []);
 
-  // The card's reason, once per appearance, for the logs (credits vs fallback).
+  // Why the card is up, once per appearance, for the logs: the marker (or
+  // the fallback), the duration it was judged against and the speed.
   const cardKey = card ? `${card.kind}:${card.reason}:${Math.round(card.at)}` : null;
   useEffect(() => {
     if (!card) return;
-    console.info(`[upnext] card ${card.kind} at ${card.at.toFixed(1)} s (${card.reason})`);
+    const credits = card.reason === "credits" ? skipMarkers.credits : undefined;
+    const why = credits
+      ? `credits ${credits.start.toFixed(1)}-${credits.end.toFixed(1)} s from ${credits.source}`
+      : "fallback before the end";
+    console.info(
+      `[upnext] card ${card.kind} at ${card.at.toFixed(1)} s (${why}; playhead ${currentTime.toFixed(1)} s, ` +
+        `duration ${mediaEnd.toFixed(1)} s, ${playbackRate}x, autoplay ${autoPlayNextEpisode ? "on" : "off"})`
+    );
     // For the hidden self-test (lib/selftest.ts).
-    window.dispatchEvent(new CustomEvent("akflix-upnext", { detail: { type: "card", ...card } }));
+    window.dispatchEvent(
+      new CustomEvent("akflix-upnext", {
+        detail: { type: "card", ...card, source: credits?.source, duration: mediaEnd, rate: playbackRate, time: currentTime },
+      })
+    );
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cardKey]);
   useEffect(() => {
@@ -2058,6 +2100,33 @@ export default function PlayerHost() {
   const onEnded = async () => {
     if (seeker.replacing() || advancingRef.current) return;
     const finishedRequest = directRequestRef.current;
+    const endedVideo = videoRef.current;
+    if (finishedRequest && endedVideo) {
+      // WebKit ends where the stream stops. A conversion whose source dropped
+      // ends wherever FFmpeg got to (at 2x playback catches up with it), and
+      // that is not the end of the episode: pick it up again from here. A
+      // second end at the same point is the file's own end after all.
+      const position = finishedRequest.compatibility
+        ? finishedRequest.compatibility.startSeconds + endedVideo.currentTime
+        : endedVideo.currentTime;
+      const real = endIsReal({ position, duration: mediaEnd, durationSettled: mediaEndSettled });
+      const again = earlyEndRef.current !== null && Math.abs(earlyEndRef.current - position) < 5;
+      if (!real && !again) {
+        earlyEndRef.current = position;
+        console.warn(
+          `[upnext] ended at ${position.toFixed(1)} s of ${mediaEnd.toFixed(1)} s ` +
+            `(${mediaEndSettled ? "the file's duration" : "estimate"}, ${playbackRate}x): the stream stopped early, ` +
+            `reconnecting instead of starting the next episode`
+        );
+        if (finishedRequest.compatibility) {
+          if (seeker.reconnect(true)) setReconnecting(true);
+        } else {
+          rereadDirectSource(true);
+        }
+        return;
+      }
+      if (!real) console.warn(`[upnext] ended at ${position.toFixed(1)} s again: taken as the end of the file`);
+    }
     const nextDirectEpisode = finishedRequest?.episodeQueue?.[0];
     const nextExists = !!nextDirectEpisode || !!nextEpisodeRef.current;
     if (nextExists && !autoplayAtEnd(autoPlayNextEpisode, autoplayStreakRef.current, true)) {
@@ -2260,6 +2329,7 @@ export default function PlayerHost() {
             // until the file's own duration is probed.
             if (request && !request.compatibility && Number.isFinite(own) && own > 0) {
               request.durationSeconds = own;
+              setDurationSettled(true);
             }
             const mediaDuration =
               request?.durationSeconds && request.durationSeconds > 0 ? request.durationSeconds : own;

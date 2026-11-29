@@ -41,6 +41,12 @@ export const INTRO_MAX_SECONDS = 180;
 export const CREDITS_MIN_SECONDS = 15;
 /** End credits run to the end, give or take a post-credits scene or preview. */
 export const CREDITS_TAIL_SECONDS = 60;
+/**
+ * Credits sit at the same distance from the end in every episode of a season
+ * (give or take a preview): audio two episodes share at distances further
+ * apart than this is a recurring song or cue, not the credits.
+ */
+export const CREDITS_POSITION_AGREEMENT = 45;
 /** Intro (and credits) signatures kept per season: intros can change mid-season. */
 export const MAX_SIGNATURES = 3;
 
@@ -348,9 +354,17 @@ export async function analyzeSkipMarkers(job: SkipAnalysis): Promise<SkipMarkers
             aRange: [start, readUntil],
             bRange: [other.duration - closingWindow(other.duration), other.duration],
           });
-          if (match && reaches(match.a.end)) {
-            return { from: match.a.start, how: `shared with episode ${other.episode}`, match };
+          if (!match || !reaches(match.a.end)) continue;
+          const fromEnd = duration - match.a.start;
+          const otherFromEnd = other.duration - match.b.start;
+          if (Math.abs(fromEnd - otherFromEnd) > CREDITS_POSITION_AGREEMENT) {
+            log(
+              `closing audio shared with episode ${other.episode} is not the credits: ` +
+                `${fromEnd.toFixed(0)} s before the end here, ${otherFromEnd.toFixed(0)} s there`
+            );
+            continue;
           }
+          return { from: match.a.start, how: `shared with episode ${other.episode}, ${fromEnd.toFixed(0)} s before the end`, match };
         }
         return null;
       };

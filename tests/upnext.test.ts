@@ -262,18 +262,16 @@ test("credits card for a movie: only at known credits, Watch Credits / Back to b
 });
 
 test("Next Episode countdown: 10 s of playback, pauses with it, off with autoplay", () => {
-  const at = { autoplay: true, streak: 0, shownAt: 2400 };
-  assert.deepEqual(nextCountdown({ ...at, time: 2400 }), { left: NEXT_COUNTDOWN_SECONDS, progress: 0, stillWatching: false, due: false });
-  assert.deepEqual(nextCountdown({ ...at, time: 2405 }), { left: 5, progress: 0.5, stillWatching: false, due: false });
-  // Paused: media time does not move, neither does the countdown.
-  assert.equal(nextCountdown({ ...at, time: 2405 }).left, 5);
-  assert.equal(nextCountdown({ ...at, time: 2410 }).due, true);
-  assert.deepEqual(nextCountdown({ ...at, autoplay: false, time: 2420 }), { left: null, progress: 0, stillWatching: false, due: false });
+  const at = { autoplay: true, streak: 0 };
+  assert.deepEqual(nextCountdown({ ...at, elapsed: 0 }), { left: NEXT_COUNTDOWN_SECONDS, progress: 0, stillWatching: false, due: false });
+  assert.deepEqual(nextCountdown({ ...at, elapsed: 5 }), { left: 5, progress: 0.5, stillWatching: false, due: false });
+  assert.equal(nextCountdown({ ...at, elapsed: 10 }).due, true);
+  assert.deepEqual(nextCountdown({ ...at, autoplay: false, elapsed: 20 }), { left: null, progress: 0, stillWatching: false, due: false });
 });
 
 test("Are you still watching? after 3 episodes autoplay started with no input", () => {
-  assert.equal(nextCountdown({ autoplay: true, streak: STILL_WATCHING_AFTER - 1, shownAt: 0, time: 20 }).due, true);
-  const asked = nextCountdown({ autoplay: true, streak: STILL_WATCHING_AFTER, shownAt: 0, time: 20 });
+  assert.equal(nextCountdown({ autoplay: true, streak: STILL_WATCHING_AFTER - 1, elapsed: 20 }).due, true);
+  const asked = nextCountdown({ autoplay: true, streak: STILL_WATCHING_AFTER, elapsed: 20 });
   assert.equal(asked.stillWatching, true);
   assert.equal(asked.due, false);
   assert.equal(autoplayAtEnd(true, STILL_WATCHING_AFTER - 1, true), true);

@@ -52,6 +52,24 @@ const LIMITS: Record<SkipKind, { min: number; max: number }> = {
   credits: { min: 10, max: 900 },
 };
 
+/**
+ * End credits start in the last fifth of a file, at most LIMITS.credits.max
+ * before its end, and run to it give or take a post-credits scene or a
+ * preview. Credits in the skip caches (2026-11-29) start at 90-99% of their
+ * files (VisionQuest ~280 s of 62 min, Dexter 48 s, Friends ~15 s); halfway
+ * (the old rule) let a wrong database answer or a shared song end an episode
+ * in the middle.
+ */
+export const CREDITS_MIN_SHARE = 0.8;
+export const CREDITS_END_SLACK = 120;
+/** An episode's Next Episode never comes earlier than this before the end. */
+export const EPISODE_CREDITS_MAX_LEAD = 600;
+
+/** The earliest an end-credits marker may start in a file of `duration` seconds. */
+export function earliestCredits(duration: number): number {
+  return Math.max(duration * CREDITS_MIN_SHARE, duration - LIMITS.credits.max);
+}
+
 /** Sanity checks every marker must pass before the player may use it. */
 export function plausibleSegment(kind: SkipKind, segment: { start: number; end: number }, duration: number): boolean {
   const { start, end } = segment;
@@ -61,7 +79,9 @@ export function plausibleSegment(kind: SkipKind, segment: { start: number; end: 
   if (length < limits.min || length > limits.max) return false;
   if (duration > 0) {
     if (end > duration + 1) return false;
-    if (kind === "credits") return start >= duration * 0.5 && start < duration - 1;
+    if (kind === "credits") {
+      return start >= earliestCredits(duration) && start < duration - 1 && end >= duration - CREDITS_END_SLACK;
+    }
     // An intro or recap sits in the first part of an episode.
     return start <= Math.max(duration * 0.5, 60) && length < duration * 0.5;
   }
@@ -293,6 +313,12 @@ export interface CreditsCardInput {
   time: number;
   /** The file's duration; 0 while unknown. */
   duration: number;
+  /**
+   * False while `duration` is only an estimate (the catalog runtime of a
+   * conversion before the file is probed): no card then, the end itself still
+   * moves on. Absent: the duration is the file's own.
+   */
+  durationSettled?: boolean;
   /** An episode (a movie gets a card only at detected credits). */
   isEpisode: boolean;
   /** There is a next episode (false for a series finale). */
@@ -314,8 +340,14 @@ export interface CreditsCard {
 export function creditsCard(input: CreditsCardInput): CreditsCard | null {
   const { markers, time, duration } = input;
   if (input.dismissed || !(duration > 0) || time >= duration - 0.5) return null;
+  if (input.durationSettled === false) return null;
   if (input.isEpisode && !input.hasNext) return null; // the series finale: nothing to offer
-  const credits = markers.credits && plausibleSegment("credits", markers.credits, duration) ? markers.credits : null;
+  const credits =
+    markers.credits &&
+    plausibleSegment("credits", markers.credits, duration) &&
+    (!input.isEpisode || markers.credits.start >= duration - EPISODE_CREDITS_MAX_LEAD)
+      ? markers.credits
+      : null;
   let card: CreditsCard | null = null;
   if (credits) card = { kind: input.isEpisode ? "next" : "movie", at: credits.start, reason: "credits" };
   else if (input.isEpisode) {
@@ -325,14 +357,33 @@ export function creditsCard(input: CreditsCardInput): CreditsCard | null {
   return card && time >= card.at ? card : null;
 }
 
+/**
+ * How long the card has been up, in real seconds of playback: media time
+ * divided by the playback rate (10 s at 2x is 20 s of the episode), held
+ * while paused or buffering (no time updates), and not moved by seeks.
+ */
+export interface CountdownClock {
+  /** Media time at the last update. */
+  at: number;
+  /** Real seconds of playback since the card appeared. */
+  elapsed: number;
+}
+
+export function advanceCountdown(clock: CountdownClock, time: number, rate: number): CountdownClock {
+  const speed = Number.isFinite(rate) && rate > 0 ? rate : 1;
+  const step = time - clock.at;
+  // Played on (a seek jumps further than updates are apart, either way).
+  const played = step > 0 && step <= CONTINUOUS_PLAYBACK_STEP * Math.max(1, speed);
+  return { at: time, elapsed: clock.elapsed + (played ? step / speed : 0) };
+}
+
 export interface NextCountdownInput {
   /** Settings: Autoplay next episode. */
   autoplay: boolean;
   /** Episodes autoplay started in a row with no input from the viewer. */
   streak: number;
-  /** Media time the card appeared at (the countdown follows playback: it pauses with it). */
-  shownAt: number;
-  time: number;
+  /** Real seconds of playback since the card appeared (CountdownClock.elapsed). */
+  elapsed: number;
 }
 
 export interface NextCountdown {
@@ -349,9 +400,29 @@ export interface NextCountdown {
 export function nextCountdown(input: NextCountdownInput): NextCountdown {
   const stillWatching = input.autoplay && input.streak >= STILL_WATCHING_AFTER;
   if (!input.autoplay || stillWatching) return { left: null, progress: 0, stillWatching, due: false };
-  const elapsed = Math.max(0, input.time - input.shownAt);
+  const elapsed = Number.isFinite(input.elapsed) ? Math.max(0, input.elapsed) : 0;
   const left = Math.max(0, NEXT_COUNTDOWN_SECONDS - elapsed);
   return { left, progress: Math.min(1, elapsed / NEXT_COUNTDOWN_SECONDS), stillWatching: false, due: left <= 0 };
+}
+
+/**
+ * A player reports `ended` where its stream stops, which is not always the
+ * file's end: a conversion whose source dropped (FFmpeg finishes the playlist
+ * with what it has; at 2x playback catches up with it), or a stream cut short.
+ * The end is real within END_SLACK_SECONDS (or END_SLACK_SHARE) of the
+ * duration; against a catalog estimate only within ESTIMATE_SLACK_SHARE.
+ */
+export const END_SLACK_SECONDS = 60;
+export const END_SLACK_SHARE = 0.02;
+export const ESTIMATE_SLACK_SHARE = 0.15;
+
+export function endIsReal(input: { position: number; duration: number; durationSettled: boolean }): boolean {
+  const { position, duration } = input;
+  if (!(duration > 0) || !Number.isFinite(position)) return true;
+  const slack = input.durationSettled
+    ? Math.max(END_SLACK_SECONDS, duration * END_SLACK_SHARE)
+    : Math.max(5 * END_SLACK_SECONDS, duration * ESTIMATE_SLACK_SHARE);
+  return position >= duration - slack;
 }
 
 /** Whether the end of an episode starts the next one by itself. */
