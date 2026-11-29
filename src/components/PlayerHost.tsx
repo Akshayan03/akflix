@@ -90,6 +90,7 @@ import MiniPlayer from "@/components/MiniPlayer";
 import SkipControls, { type CreditsCardView, type SkipNotice } from "@/components/SkipControls";
 import { openingWindow } from "@/lib/skip/detector";
 import { desktopSkipReader, probeMediaDuration } from "@/lib/skip/desktopSource";
+import { withTimeout } from "@/lib/withTimeout";
 import {
   advanceCountdown,
   autoplayAtEnd,
@@ -2109,13 +2110,27 @@ export default function PlayerHost() {
       const position = finishedRequest.compatibility
         ? finishedRequest.compatibility.startSeconds + endedVideo.currentTime
         : endedVideo.currentTime;
-      const real = endIsReal({ position, duration: mediaEnd, durationSettled: mediaEndSettled });
+      let end = { duration: mediaEnd, settled: mediaEndSettled };
+      let real = endIsReal({ position, duration: end.duration, durationSettled: end.settled });
+      const input = captionInputRef.current;
+      if (!real && !mediaEndSettled && input) {
+        // Only the catalog estimate to go by: ask the file itself first.
+        const probed = await withTimeout(() => probeMediaDuration(input), 6_000).catch(() => 0);
+        if (directRequestRef.current !== finishedRequest || advancingRef.current) return;
+        if (probed > 0) {
+          finishedRequest.durationSeconds = probed;
+          setDurationSettled(true);
+          _sync({ duration: probed });
+          end = { duration: probed, settled: true };
+          real = endIsReal({ position, duration: probed, durationSettled: true });
+        }
+      }
       const again = earlyEndRef.current !== null && Math.abs(earlyEndRef.current - position) < 5;
       if (!real && !again) {
         earlyEndRef.current = position;
         console.warn(
-          `[upnext] ended at ${position.toFixed(1)} s of ${mediaEnd.toFixed(1)} s ` +
-            `(${mediaEndSettled ? "the file's duration" : "estimate"}, ${playbackRate}x): the stream stopped early, ` +
+          `[upnext] ended at ${position.toFixed(1)} s of ${end.duration.toFixed(1)} s ` +
+            `(${end.settled ? "the file's duration" : "estimate"}, ${playbackRate}x): the stream stopped early, ` +
             `reconnecting instead of starting the next episode`
         );
         if (finishedRequest.compatibility) {
